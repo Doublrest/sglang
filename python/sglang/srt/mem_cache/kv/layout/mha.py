@@ -617,6 +617,10 @@ class MHAView(MHAKVView):
 
     # -- host transfer and PD --
 
+    def bind_token_origins(self, memory) -> torch.Tensor:
+        self.token_origins = memory.tensors["token_origins"].view(-1, 2)
+        return self.token_origins
+
     def host_layout(self):
         from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
 

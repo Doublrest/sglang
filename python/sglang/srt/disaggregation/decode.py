@@ -519,6 +519,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     corrector_context: Optional[CorrectorContext] = None
     corrector_on_wire: bool = False
+    on_sidecar_decode_admitted: Optional[Callable[[Req], None]] = None
 
     _defer_publish: bool = False
 
@@ -548,6 +549,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         draft_kv_ring: Optional[DFlashDraftKVRing],
         corrector_context: Optional[CorrectorContext] = None,
         corrector_on_wire: bool = False,
+        on_sidecar_decode_admitted: Optional[Callable[[Req], None]] = None,
     ):
         parallel = get_parallel()
         self.req_to_token_pool = req_to_token_pool
@@ -557,6 +559,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.draft_kv_ring = draft_kv_ring
         self.corrector_context = corrector_context
         self.corrector_on_wire = corrector_on_wire
+        self.on_sidecar_decode_admitted = on_sidecar_decode_admitted
         self.is_mla_backend = is_mla_backend(self.token_to_kv_pool)
         # Whether the last move_preallocated stopped on a full host staging pool.
         self.host_pool_blocked = False
@@ -1300,6 +1303,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req=req, kv_receiver=kv_receiver, is_rebootstrap=is_rebootstrap
         )
         move([decode_req], self.queue)
+        if self.on_sidecar_decode_admitted is not None:
+            self.on_sidecar_decode_admitted(req)
         return decode_req
 
     def hold_rebootstrap(self, req: Req) -> None:
@@ -4651,14 +4656,25 @@ class SchedulerDisaggregationDecodeMixin:
         set_time_batch(can_run_list, "set_forward_entry_time")
 
         # construct a schedule batch with those requests and mark as decode
-        new_batch = ScheduleBatch.init_new(
-            can_run_list,
-            self.req_to_token_pool,
-            self.token_to_kv_pool_allocator,
-            self.tree_cache,
-            self.model_config,
-            self.spec_algorithm,
-        )
+        if self.has_activation_monitors:
+            new_batch = ScheduleBatch.init_new(
+                can_run_list,
+                self.req_to_token_pool,
+                self.token_to_kv_pool_allocator,
+                self.tree_cache,
+                self.model_config,
+                self.spec_algorithm,
+                has_activation_monitors=True,
+            )
+        else:
+            new_batch = ScheduleBatch.init_new(
+                can_run_list,
+                self.req_to_token_pool,
+                self.token_to_kv_pool_allocator,
+                self.tree_cache,
+                self.model_config,
+                self.spec_algorithm,
+            )
 
         # construct fake completed prefill
         new_batch.prepare_for_prebuilt()

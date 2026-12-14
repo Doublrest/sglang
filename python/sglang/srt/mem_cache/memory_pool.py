@@ -3188,6 +3188,18 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             v_size_bytes += get_tensor_size_bytes(self.dq_v_buffer)
         return k_size_bytes, v_size_bytes
 
+    def allocate_token_origins(self) -> torch.Tensor:
+        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+            self.token_origins = torch.zeros(
+                (self.size + self.page_size, 2),
+                dtype=torch.int64,
+                device=self.device,
+            )
+        self.host_capacity_bytes = sum(self.get_kv_size_bytes()) + (
+            self.token_origins.numel() * self.token_origins.element_size()
+        )
+        return self.token_origins
+
     # for disagg
     def _pd_registerable_tensors(self):
         """Buffers to register for PD KV transfer, in ``_kv_buffer_descs`` order.

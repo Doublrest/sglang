@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -158,9 +159,11 @@ def _assert_pages_equal(host_ref, device_ref, host_pages, device_pages) -> None:
     ],
 )
 def test_kv_origins_follow_host_backup_and_restore(layout, io_backend):
+    from sglang.srt.activation_monitors.sidecar_binding import SidecarBinding
     from sglang.srt.managers.cache_controller import LayerDoneCounter
     from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
     from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+    from sglang.srt.model_executor.forward_mode import ForwardMode
 
     head_num = 2  # Exercise the head dimension in page_head's permutation.
     pool = MHATokenToKVPool(
@@ -252,8 +255,22 @@ def test_kv_origins_follow_host_backup_and_restore(layout, io_backend):
                     pool, load_ids, load_dst, layer, io_backend
                 )
                 counter.events[counter.producer_index].complete(layer)
-        pool.layer_transfer_counter.wait_until(0)
+        binding = object.__new__(SidecarBinding)
+        binding.cache_owner, binding.origin_load_layer = pool, 0
+        binding.token_origins, binding.history_window = origins, 2
+        binding.history_v2p, binding.input_scores = None, False
+        binding.req_to_token = dst[:2].view(1, -1)
+        binding.prepare(
+            SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                input_ids=torch.tensor([7], device=DEVICE),
+                req_pool_indices=torch.tensor([0], device=DEVICE),
+                seq_lens=torch.tensor([3], device=DEVICE),
+                extend_seq_lens=torch.tensor([1], device=DEVICE),
+            )
+        )
         torch.cuda.synchronize()
+        torch.testing.assert_close(binding.history[0], expected[:2], rtol=0, atol=0)
         assert torch.equal(origins[dst], expected)
         assert torch.equal(origins[src], stale_src)
         for buffer, value in zip(buffers, expected_kv, strict=True):

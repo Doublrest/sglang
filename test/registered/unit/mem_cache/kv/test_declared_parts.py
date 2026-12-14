@@ -619,6 +619,7 @@ class TestDeclaredParts(CustomTestCase):
         cfg._unified_plan = None
         cfg._unified_sized = None
         cfg.is_draft_worker = False
+        cfg.token_metadata_bytes = 0
         cfg.spec_aux_config = SimpleNamespace(draft_kv_num_layers=1)
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 

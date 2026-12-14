@@ -484,6 +484,7 @@ class KVCacheConfigurator:
     sparse_kv_budget_plan: Optional[BudgetPlan] = field(default=None, init=False)
     kv_cache_dtype_str: Optional[str] = None
     extra_mamba_cache_bytes_per_req: int = 0
+    token_metadata_bytes: int = 0
     extra_mamba_cache_bytes_per_request_row: int = 0
     allocate_intermediate_ssm: bool = True
     mambaish_config: Optional[Any] = field(init=False)
@@ -1360,6 +1361,25 @@ class KVCacheConfigurator:
             full_layer_parts=full_layer_parts,
             **window,
             **state,
+        )
+
+    def _token_metadata_parts(self):
+        metadata_bytes = self.token_metadata_bytes
+        if not metadata_bytes or self.is_draft_worker:
+            return ()
+        from sglang.srt.mem_cache.kv.decl import DerivedPartDecl, TensorPartDecl
+
+        if metadata_bytes != 16:
+            raise ValueError("Unified KV token metadata must be 16 bytes per token")
+        return (
+            DerivedPartDecl(
+                sub_pool="full",
+                part=TensorPartDecl(
+                    name="token_origins",
+                    shape=(self.page_size, 2),
+                    dtype=torch.int64,
+                ),
+            ),
         )
 
     def _init_unified_pools(self, *, sizes: _PoolSizes) -> KVStorage:
@@ -4066,6 +4086,7 @@ class KVCacheConfigurator:
                 speculative_num_draft_tokens=None
                 if _pd_prefill_skips_mamba_spec_state()
                 else max_speculative_num_draft_tokens(),
+                derived_parts=self._token_metadata_parts(),
             )
         from sglang.srt.mem_cache.kv.decl import StateLifetime, WindowLifetime
 

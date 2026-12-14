@@ -9,6 +9,7 @@ from sglang.srt.mem_cache.device_pool_info import MHABufferInfo, PageEnvelopeBuf
 from sglang.srt.mem_cache.kv.memory.host_backing import _SharedPageEnvelopeHostBacking
 from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
+from sglang.srt.mem_cache.pool_host.common import make_kernel_ptr_table
 from sglang.srt.utils import is_cuda, is_hip, is_xpu
 from sglang.srt.utils.device import async_h2d_tensor
 
@@ -77,11 +78,11 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
                 "Unified page-envelope host pools do not support packed MTP draft pools."
             )
 
-        buffer_info = (
-            _capture_page_envelope(device_pool)
-            if _buffer_info is None
-            else _buffer_info
-        )
+        if _buffer_info is None:
+            buffer_info = _capture_page_envelope(device_pool)
+        else:
+            buffer_info = _buffer_info
+            buffer_info.validate()
         device_page_buffer = buffer_info.pages
         if device_page_buffer.ndim != 2:
             raise ValueError(
@@ -102,9 +103,15 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
         if layout not in {"layer_first", "page_first", "page_first_direct"}:
             raise ValueError(f"Unsupported layout: {layout}")
         if _is_xpu:
-            require_kvcacheio_ops(
-                pool=type(self).__name__, layout=layout, ops=self._kvcacheio_ops
-            )
+            ops = self._kvcacheio_ops
+            if buffer_info.page_parts:
+                ops = {
+                    **ops,
+                    "kernel": {
+                        k: (*v, "transfer_kv_direct") for k, v in ops["kernel"].items()
+                    },
+                }
+            require_kvcacheio_ops(pool=type(self).__name__, layout=layout, ops=ops)
 
         if _shared_backing is None:
             _shared_backing = _SharedPageEnvelopeHostBacking(
@@ -123,6 +130,22 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
         self._shared_backing = _shared_backing
         self._device_page_buffer = device_page_buffer
         self._host_page_buffer_view = _shared_backing.page_buffer(pool_label)
+        self._has_derived_page_parts = bool(buffer_info.page_parts)
+        self._derived_part_plans: tuple[tuple[object, ...], ...] = ()
+        self._uses_direct_fallback = False
+        if self._has_derived_page_parts:
+            device_parts = (device_page_buffer, *buffer_info.page_parts)
+            host_parts = self._host_page_buffer_view.split(
+                [part.shape[1] for part in device_parts], dim=1
+            )
+            self._derived_part_plans = self._build_derived_part_plans(
+                host_parts, device_parts, pin_memory=pin_memory
+            )
+            self._uses_direct_fallback = (
+                device_page_buffer.device.type != "cpu"
+                and any(plan[2] == "direct" for plan in self._derived_part_plans)
+            )
+        page_bytes = buffer_info.host_page_bytes
         self.size_per_token = page_bytes // page_size
         self.item_bytes = page_bytes
         self.page_size = page_size
@@ -153,6 +176,87 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
         self.lock = _shared_backing.lock
         self._destroyed = False
         _shared_backing.retain(pool_label)
+
+    @staticmethod
+    def _build_derived_part_plans(
+        host_parts: tuple[torch.Tensor, ...],
+        device_parts: tuple[torch.Tensor, ...],
+        *,
+        pin_memory: bool,
+    ) -> tuple[tuple[object, ...], ...]:
+        plans: list[tuple[object, ...]] = []
+        warmed_row_transfer = False
+        for host, device_rows in zip(host_parts, device_parts, strict=True):
+            if device_rows.device.type == "cpu":
+                plans.append((host, device_rows, "cpu", None))
+                continue
+            if host.is_contiguous() and device_rows.is_contiguous():
+                plans.append((host, device_rows, "contiguous", device_rows.shape[1]))
+                continue
+            if (
+                _is_cuda
+                and device_rows.device.type == "cuda"
+                and not any(
+                    value % 128
+                    for value in (
+                        host.data_ptr(),
+                        device_rows.data_ptr(),
+                        host.stride(0),
+                        device_rows.stride(0),
+                        device_rows.shape[1],
+                    )
+                )
+            ):
+                if not warmed_row_transfer:
+                    from sglang.kernels.ops.kvcache.nvfp4_hicache import (
+                        warmup_page_row_transfer,
+                    )
+
+                    warmup_page_row_transfer()
+                    warmed_row_transfer = True
+                tables = (
+                    make_kernel_ptr_table(
+                        [host],
+                        device_rows.device,
+                        host_memory_registered=pin_memory,
+                    ),
+                    make_kernel_ptr_table(
+                        [device_rows],
+                        device_rows.device,
+                        host_memory_registered=False,
+                    ),
+                )
+                plans.append((host, device_rows, "row_table", tables))
+                continue
+            element_bytes = device_rows.shape[1] * device_rows.element_size()
+            host_stride_bytes = host.stride(0) * host.element_size()
+            device_stride_bytes = device_rows.stride(0) * device_rows.element_size()
+            aligned_16 = (
+                host.data_ptr() % 16 == 0
+                and device_rows.data_ptr() % 16 == 0
+                and host_stride_bytes % 16 == 0
+                and device_stride_bytes % 16 == 0
+            )
+            unroll = 8 if device_rows.shape[1] < 32 else None
+            can_jit = False
+            if aligned_16 and (_is_cuda or _is_hip):
+                from sglang.kernels.ops.kvcache.hicache import (
+                    TMA_STAGE_BYTES,
+                    can_use_hicache_jit_kernel,
+                )
+
+                can_jit = (
+                    0 < element_bytes <= TMA_STAGE_BYTES
+                    and can_use_hicache_jit_kernel(
+                        element_size=element_bytes,
+                        unroll=unroll,
+                    )
+                )
+            if can_jit:
+                plans.append((host, device_rows, "jit", unroll))
+            else:
+                plans.append((host, device_rows, "direct", None))
+        return tuple(plans)
 
     @classmethod
     def build_hybrid_swa_pool_pair(
@@ -233,6 +337,9 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
             return [self._shared_backing.raw]
         return []
 
+    def supports_storage_backend(self, backend: str) -> bool:
+        return not self._has_derived_page_parts
+
     def clear(self) -> None:
         self._shared_backing.clear(self.pool_label)
 
@@ -252,6 +359,8 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
             self.pool_label, host_indices
         )
         if io_backend == "kernel":
+            if self._uses_direct_fallback:
+                return host_indices.cpu(), device_indices.cpu()
             if not host_indices.is_cuda:
                 host_indices = async_h2d_tensor(
                     host_indices, device=self._device_page_buffer.device
@@ -298,6 +407,7 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
         self._destroyed = True
         self.kv_buffer = None
         self._host_page_buffer_view = None
+        self._derived_part_plans = ()
         self._shared_backing.release(self.pool_label)
 
     def _to_page_indices(self, indices: torch.Tensor) -> torch.Tensor:
@@ -369,6 +479,95 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
                 page_size=1,
             )
 
+    def _transfer_derived_parts(
+        self,
+        host_pages: torch.Tensor,
+        device_pages: torch.Tensor,
+        io_backend: str,
+        *,
+        load: bool,
+    ) -> None:
+        if io_backend not in {"kernel", "direct"}:
+            raise ValueError(f"Unsupported io_backend: {io_backend}")
+        if self._device_page_buffer.device.type == "cpu":
+            for host, device_rows, _, _ in self._derived_part_plans:
+                src, dst = (host, device_rows) if load else (device_rows, host)
+                src_pages, dst_pages = (
+                    (host_pages, device_pages) if load else (device_pages, host_pages)
+                )
+                dst.index_copy_(0, dst_pages, src.index_select(0, src_pages))
+            return
+
+        if not (_is_cuda or _is_hip or _is_xpu):
+            raise RuntimeError(
+                "Unified page-envelope transfers require a CUDA, ROCm or XPU device."
+            )
+        if io_backend == "direct" or self._uses_direct_fallback:
+            host_cpu = (
+                host_pages if host_pages.device.type == "cpu" else host_pages.cpu()
+            )
+            device_cpu = (
+                device_pages
+                if device_pages.device.type == "cpu"
+                else device_pages.cpu()
+            )
+            src_pages, dst_pages = (
+                (host_cpu, device_cpu) if load else (device_cpu, host_cpu)
+            )
+            for host, device_rows, _, _ in self._derived_part_plans:
+                src, dst = (host, device_rows) if load else (device_rows, host)
+                transfer_kv_direct(
+                    src_layers=[src],
+                    dst_layers=[dst],
+                    src_indices=src_pages,
+                    dst_indices=dst_pages,
+                    page_size=1,
+                )
+            return
+
+        src_pages, dst_pages = (
+            (host_pages, device_pages) if load else (device_pages, host_pages)
+        )
+        for host, device_rows, mode, payload in self._derived_part_plans:
+            src, dst = (host, device_rows) if load else (device_rows, host)
+            if mode == "contiguous":
+                transfer_kv_per_layer_mla(
+                    src=src,
+                    dst=dst,
+                    src_indices=src_pages,
+                    dst_indices=dst_pages,
+                    item_size=payload,
+                )
+            elif mode == "row_table":
+                from sglang.kernels.ops.kvcache.nvfp4_hicache import (
+                    transfer_page_rows,
+                )
+
+                for table in payload:
+                    table.record_stream(torch.cuda.current_stream())
+                transfer_page_rows(
+                    *payload,
+                    host_pages,
+                    device_pages,
+                    host_stride=host.stride(0),
+                    device_stride=device_rows.stride(0),
+                    row_bytes=device_rows.shape[1],
+                    load=load,
+                )
+            else:
+                from sglang.kernels.ops.kvcache.hicache import (
+                    transfer_hicache_one_layer_mla,
+                )
+
+                transfer_hicache_one_layer_mla(
+                    dst,
+                    dst_pages,
+                    src,
+                    src_pages,
+                    element_dim=device_rows.shape[1],
+                    unroll=payload,
+                )
+
     @contextmanager
     def _direct_transfer(self, host_indices, device_indices, io_backend):
         device = self._device_page_buffer.device
@@ -410,13 +609,18 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
     ):
         if not self._has_transfer_indices(host_indices, device_indices):
             return
-        self._transfer_pages(
-            self._device_page_buffer,
-            self._host_page_buffer_view,
-            self._to_page_indices(device_indices),
-            self._to_page_indices(host_indices),
-            io_backend,
-        )
+        device_pages = self._to_page_indices(device_indices)
+        host_pages = self._to_page_indices(host_indices)
+        if not self._has_derived_page_parts:
+            self._transfer_pages(
+                self._device_page_buffer,
+                self._host_page_buffer_view,
+                device_pages,
+                host_pages,
+                io_backend,
+            )
+            return
+        self._transfer_derived_parts(host_pages, device_pages, io_backend, load=False)
 
     def load_to_device_per_layer(
         self,
@@ -467,13 +671,18 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
             host_indices, device_indices
         ):
             return
-        self._transfer_pages(
-            self._host_page_buffer_view,
-            self._device_page_buffer,
-            self._to_page_indices(host_indices),
-            self._to_page_indices(device_indices),
-            io_backend,
-        )
+        host_pages = self._to_page_indices(host_indices)
+        device_pages = self._to_page_indices(device_indices)
+        if not self._has_derived_page_parts:
+            self._transfer_pages(
+                self._host_page_buffer_view,
+                self._device_page_buffer,
+                host_pages,
+                device_pages,
+                io_backend,
+            )
+            return
+        self._transfer_derived_parts(host_pages, device_pages, io_backend, load=True)
 
     def get_data_page(self, index, flat: bool = True) -> torch.Tensor:
         with self._shared_backing.layout_lease():

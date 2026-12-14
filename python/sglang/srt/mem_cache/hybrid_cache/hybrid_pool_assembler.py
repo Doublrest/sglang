@@ -200,7 +200,15 @@ def build_kv_host_pool(
             target_layer_num=geometry.target_layer_num,
         )
     else:
+        from sglang.srt.mem_cache.kv.memory.views import KVLayoutView
+        from sglang.srt.mem_cache.memory_pool import KVCache
+
         kwargs.update(mha_kwargs)
+        if (
+            isinstance(kv_pool, (KVCache, KVLayoutView))
+            and kv_pool.token_origins is not None
+        ):
+            kwargs["token_origins"] = kv_pool.token_origins
     if parallel.dcp_enabled:
         assert use_mla, (
             "HiCache + DCP is only wired for the MLA host pool; the MHA host "
@@ -1744,6 +1752,10 @@ def build_unified_host_stack(
     if envelope is not None and (
         any(token_drafts.values())
         or owner_id_drafts
+        or (
+            storage.allocator.arena.page_parts
+            and memory.hicache_storage_backend is not None
+        )
         or not HybridCacheController.supports_page_envelope_host(
             memory.hicache_storage_backend
         )

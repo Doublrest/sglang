@@ -84,7 +84,7 @@ class _SharedPageEnvelopeHostBacking:
         if len(shared_regions) != 1:
             raise ValueError("Unified full and SWA pools must share one device region.")
 
-        page_bytes = [int(buffer.shape[1]) for buffer in device_buffers]
+        page_bytes = [info.host_page_bytes for info in buffer_infos]
         if host_size > 0:
             token_capacities = [
                 int(host_size * 1e9 * pool.page_size // item_bytes)
@@ -126,9 +126,17 @@ class _SharedPageEnvelopeHostBacking:
                 int(device_total_bytes * host_to_device_ratio) + max(page_bytes),
                 *nominal_view_bytes,
             )
-        # Transfer backends register this backing in items of each sharing pool's
-        # page size, so keep it a whole number of pages of every pool.
-        page_multiple = math.lcm(*page_bytes)
+        if any(info.page_parts for info in buffer_infos):
+            down_page_bytes = [
+                item_bytes
+                for info, item_bytes in zip(buffer_infos, page_bytes, strict=True)
+                if info.grow_direction == "down"
+            ]
+            page_multiple = down_page_bytes[0] if down_page_bytes else max(page_bytes)
+        else:
+            # Transfer backends register this backing in items of each sharing pool's
+            # page size, so keep it a whole number of pages of every pool.
+            page_multiple = math.lcm(*page_bytes)
         if host_size == 0 and host_to_device_ratio == 0:
             total_bytes -= total_bytes % page_multiple
         else:

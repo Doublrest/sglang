@@ -2412,6 +2412,16 @@ class SchedulerDisaggregationPrefillMixin:
             state_types = (
                 self.disagg_prefill_bootstrap_queue.kv_manager.kv_args.state_types
             )
+
+            def _cache_origin_payload():
+                return state_page_indices(
+                    self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+                        self.req_to_token_pool.req_to_token[
+                            req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
+                        ]
+                    )
+                )
+
             payloads = {
                 StateType.MAMBA: _mamba_payload,
                 StateType.QSA_PENDING: _qsa_pending_payload,
@@ -2428,6 +2438,7 @@ class SchedulerDisaggregationPrefillMixin:
                 StateType.REQUEST_ROW: _request_row_payload,
                 StateType.BLOCK_SCALE: _block_scale_suffix_payload,
                 StateType.BLOCK_SCALE_SWA: _swa_payload,
+                StateType.CACHE_ORIGIN: _cache_origin_payload,
             }
             if _is_npu and isinstance(
                 self.token_to_kv_pool_allocator.get_kvcache(),

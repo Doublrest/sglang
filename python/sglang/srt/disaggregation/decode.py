@@ -76,6 +76,7 @@ from sglang.srt.disaggregation.utils import (
     all_reduce_flags,
     build_kv_layer_ids,
     build_staging_slot_metadata,
+    cache_origin_page_indices,
     end_network_transfer,
     get_dsa_tail_state_indices,
     get_kv_class,
@@ -2328,6 +2329,24 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         def _request_row_payload():
             return np.array([decode_req.req.kv.req_pool_idx], dtype=np.int32)
 
+        current_kv_indices = kv_indices
+        cached_origin_pages = None
+
+        def _cache_origin_payload():
+            nonlocal cached_origin_pages
+            if not self.scheduler.enable_hisparse:
+                cached_origin_pages = kv_to_page_indices(
+                    current_kv_indices, page_size
+                ).astype(np.int32)
+                return cached_origin_pages
+            return cache_origin_page_indices(
+                self.token_to_kv_pool_allocator,
+                self.req_to_token_pool.req_to_token,
+                decode_req.req.kv.req_pool_idx,
+                total_prefix_len,
+                seq_len,
+            )
+
         payloads = {
             StateType.MAMBA: _mamba_payload,
             StateType.QSA_PENDING: _qsa_pending_payload,
@@ -2344,6 +2363,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             StateType.REQUEST_ROW: _request_row_payload,
             StateType.BLOCK_SCALE: _block_scale_suffix_payload,
             StateType.BLOCK_SCALE_SWA: _swa_payload,
+            StateType.CACHE_ORIGIN: _cache_origin_payload,
         }
         if _is_npu and isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool):
             from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
@@ -2398,6 +2418,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             metadata_kwargs["device_kv_indices"] = device_page_indices
 
         def refresh():
+            nonlocal current_kv_indices, cached_origin_pages
             # The same rows' physical ids and state payloads, read again
             # after a page move.
             fresh_kv_indices = (
@@ -2407,8 +2428,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     raw_kv_indices
                 )
             )
-            return fresh_kv_indices, state_indices_per_entry(
+            current_kv_indices = fresh_kv_indices
+            cached_origin_pages = None
+            fresh_state_indices = state_indices_per_entry(
                 self.kv_manager.kv_args, state_types, payloads, _swa_payload
+            )
+            return (
+                cached_origin_pages
+                if cached_origin_pages is not None
+                else fresh_kv_indices,
+                fresh_state_indices,
             )
 
         reset_state = None
@@ -2419,6 +2448,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.token_to_kv_pool.clear_request_scoped_state,
                 int(decode_req.req.kv.req_pool_idx),
             )
+        send_kwargs = (
+            {"precomputed_page_indices": cached_origin_pages}
+            if cached_origin_pages is not None
+            else {}
+        )
         self._send_kv_metadata(
             decode_req,
             kv_indices,
@@ -2429,6 +2463,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             receive_rows=(total_prefix_len, fill_len),
             refresh=refresh,
             reset_state=reset_state,
+            **send_kwargs,
             **metadata_kwargs,
         )
 
@@ -2504,6 +2539,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         receive_rows: Optional[Tuple[int, int]] = None,
         refresh: Optional[Callable[[], Tuple[Any, Optional[List]]]] = None,
         reset_state: Optional[Callable[[], None]] = None,
+        precomputed_page_indices: Optional[np.ndarray] = None,
         **metadata_kwargs,
     ) -> None:
         """Send ``decode_req``'s destination, or hold it until the forward in
@@ -2547,8 +2583,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             readback_ready = torch.cuda.Event()
             readback_ready.record()
         else:
-            page_indices = self._transfer_page_indices(
-                decode_req, kv_indices, page_size
+            page_indices = (
+                precomputed_page_indices
+                if precomputed_page_indices is not None
+                else self._transfer_page_indices(decode_req, kv_indices, page_size)
             )
             device_pages, device_state_indices = page_indices, state_indices
             if (
@@ -3090,8 +3128,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
 
     def _transfer_page_indices(
-        self, decode_req: DecodeRequest, kv_indices: torch.Tensor, page_size: int
+        self,
+        decode_req: DecodeRequest,
+        kv_indices: torch.Tensor | np.ndarray,
+        page_size: int,
     ) -> np.ndarray:
+        if isinstance(kv_indices, np.ndarray):
+            return kv_indices
         # int32 for ZMQ serialization -- from_zmq reads np.int32.
         return kv_to_page_indices(kv_indices, page_size).astype(np.int32)
 

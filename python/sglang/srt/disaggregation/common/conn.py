@@ -84,6 +84,7 @@ from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
     ABORT_REASON_DECODE,
     ABORT_REASON_REQUEST,
+    ORIGIN_KV_LAYOUTS,
     MetadataBuffers,
     check_stage_state_wires,
     check_state_wire,
@@ -1973,6 +1974,15 @@ class CommonKVManager(BaseKVManager):
             )
 
         if (
+            info.kv_layout in ORIGIN_KV_LAYOUTS or self.kv_layout in ORIGIN_KV_LAYOUTS
+        ) and info.kv_layout != self.kv_layout:
+            raise RuntimeError(
+                f"KV layout mismatch: prefill server has kv_layout={info.kv_layout}, "
+                f"but decode server has kv_layout={self.kv_layout}. Both servers "
+                f"must use the same KV representation and token metadata."
+            )
+
+        if (
             info.kv_layout is not None
             and self.kv_layout is not None
             and info.kv_layout != self.kv_layout
@@ -1981,6 +1991,15 @@ class CommonKVManager(BaseKVManager):
                 f"KV layout mismatch: prefill server has kv_layout={info.kv_layout}, "
                 f"but decode server has kv_layout={self.kv_layout}. Both servers "
                 f"must use the same --dsv4-attn-backend and SGLANG_DSV4_KV_LAYOUT."
+            )
+
+        if (
+            self.kv_layout in ORIGIN_KV_LAYOUTS
+            and info.attn_tp_size != self.attn_tp_size
+        ):
+            raise RuntimeError(
+                "Activation-monitor origins PD requires matching attention TP sizes: "
+                f"prefill={info.attn_tp_size}, decode={self.attn_tp_size}."
             )
 
         self._check_prefill_state_entries(info)
